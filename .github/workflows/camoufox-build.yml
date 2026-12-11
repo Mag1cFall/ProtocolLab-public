@@ -1,0 +1,137 @@
+name: camoufox-build
+
+on:
+  push:
+    branches: [camoufox-build]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: notrim, target: windows, arch: x86_64}
+          - {variant: notrim, target: linux, arch: x86_64}
+          - {variant: notrim, target: linux, arch: arm64}
+          - {variant: notrim, target: macos, arch: x86_64}
+          - {variant: notrim, target: macos, arch: arm64}
+          - {variant: trim, target: windows, arch: x86_64}
+          - {variant: trim, target: linux, arch: x86_64}
+          - {variant: trim, target: linux, arch: arm64}
+          - {variant: trim, target: macos, arch: x86_64}
+          - {variant: trim, target: macos, arch: arm64}
+    env:
+      BUILD_TARGET: ${{ matrix.target }},${{ matrix.arch }}
+      BUILD_VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: 腾出磁盘空间
+        uses: AdityaGarg8/remove-unwanted-software@8831c82abf29b34eb2caac48d5f999ecfc0d8eef
+        with:
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+          remove-cached-tools: "true"
+          remove-swapfile: "true"
+          verbose: "false"
+      - name: 清理多余软件包
+        run: |
+          sudo apt-get remove -y '^aspnetcore-.*' '^dotnet-.*' '^llvm-.*' 'php.*' \
+            '^mongodb-.*' '^mysql-.*' > /dev/null 2>&1 || true
+          sudo apt-get remove -y azure-cli google-chrome-stable firefox mono-devel \
+            libgl1-mesa-dri --fix-missing > /dev/null 2>&1 || true
+          sudo apt-get autoremove -y > /dev/null 2>&1 || true
+          sudo apt-get clean > /dev/null 2>&1 || true
+      - uses: actions/checkout@v4
+      - name: 解开 Lab 文件
+        run: node .github/lab.mjs open
+        env:
+          LAB_KEY: ${{ secrets.LAB_KEY }}
+      - name: 取 Camoufox 源码并应用补丁
+        run: |
+          git clone --depth 1 --branch v159.0-beta.44 https://github.com/daijro/camoufox.git camoufox
+          sed -i 's/^release=.*/release=beta.44-stealth.2/' camoufox/browser/upstream.sh
+          for p in repo-patches/*.patch; do
+            [ -f "$p" ] || continue
+            if [ "${{ matrix.variant }}" = notrim ] && [ "$(basename "$p")" = "03-trim-mozconfig.patch" ]; then
+              continue
+            fi
+            git -C camoufox apply "$PWD/$p"
+          done
+          for p in patches/*.patch; do
+            [ -f "$p" ] || continue
+            base=$(basename "$p")
+            if [ "$base" = "zzz-font-ondemand-shards.patch" ]; then
+              continue
+            fi
+            if [ "${{ matrix.variant }}" = notrim ] && [ "$base" = "zzz-compile-trim.patch" ]; then
+              continue
+            fi
+            cp "$p" camoufox/browser/patches/
+          done
+          grep -q 'ExplodeLocalTime' camoufox/browser/patches/timezone-spoofing.patch
+          grep -q 'sLocale' camoufox/browser/patches/locale-spoofing.patch
+          grep -q 'value && (isSecure || isDictionary)' camoufox/browser/patches/network-patches.patch
+          test -f camoufox/browser/patches/zzz-bidi-debugger-stealth.patch
+          test -f camoufox/browser/patches/zzz-headless-skip-paint.patch
+          test -f camoufox/browser/patches/zzz-per-context-isolation.patch
+          if [ "${{ matrix.variant }}" = trim ]; then
+            test -f camoufox/browser/patches/zzz-compile-trim.patch
+          fi
+          python3 - <<'PY'
+          p = 'camoufox/browser/Makefile'
+          text = open(p, encoding='utf-8').read()
+          for target in ('package-linux', 'package-macos', 'package-windows'):
+              assert f'{target}: fonts-extract\n' in text, f'missing {target}: fonts-extract'
+              text = text.replace(f'{target}: fonts-extract\n', f'{target}:\n', 1)
+          old = '\t\t--arch $(arch) \\\n\t\t--fonts windows macos linux\n'
+          assert text.count(old) == 3, f'expected 3 --fonts blocks, got {text.count(old)}'
+          text = text.replace(old, '\t\t--arch $(arch)\n')
+          open(p, 'w', encoding='utf-8', newline='\n').write(text)
+          PY
+          mkdir -p camoufox/browser/bundle/fonts
+          printf '{"readBy":{"lin":["L","LM","LMW","LW"],"mac":["LM","LMW","M","MW"],"win":["LMW","LW","MW","W"]}}\n' > camoufox/browser/bundle/fonts/groups.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y msitools p7zip-full aria2 ccache fontconfig
+          if [ "${{ matrix.target }}" = windows ] || [ "${{ matrix.arch }}" != x86_64 ]; then
+            sudo apt-get install -y libc6-i386 lib32gcc-s1 lib32stdc++6 gcc-multilib g++-multilib
+          fi
+      - name: 交换空间
+        run: |
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+      - name: 准备源码树
+        working-directory: camoufox
+        run: python3 -m ci.run_prepare
+      - name: 构建
+        env:
+          CARGO_BUILD_JOBS: "1"
+        working-directory: camoufox
+        run: python3 -m ci.run_build --target ${{ matrix.target }} --arch ${{ matrix.arch }}
+      - name: 加密产物
+        if: always()
+        run: |
+          mkdir -p result
+          cp camoufox/browser/dist/* result/ 2>/dev/null || true
+          node .github/lab.mjs seal result sealed
+        env:
+          LAB_KEY: ${{ secrets.LAB_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: camoufox-${{ matrix.variant }}-${{ matrix.target }}-${{ matrix.arch }}
+          path: sealed
+          retention-days: 1
