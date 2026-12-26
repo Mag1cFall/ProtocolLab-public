@@ -1,0 +1,83 @@
+# 为 AIStudio2API 的一个版本生成在线更新的差分补丁与清单，写到本仓库标签为 aistudio2api-updates 的 Release
+name: AIStudio2API Updates
+run-name: AIStudio2API ${{ inputs.tag }} updates
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version to update to
+        required: true
+      source:
+        description: Repository with the release packages
+        default: Mag1cFall/AIStudio2API
+concurrency: aistudio2api-updates
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+  SOURCE: ${{ inputs.source }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  delta:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [windows-amd64, linux-amd64, linux-arm64, linux-amd64-appimage, darwin-amd64, darwin-arm64, android-arm64]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source }}
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: |
+          case "$TARGET" in
+            windows-*) package="$TARGET.zip"; extract() { unzip -p "$1" '*/aistudio2api.exe'; } ;;
+            *-appimage) package="${TARGET%-appimage}.AppImage"; extract() { cat "$1"; } ;;
+            *) package="$TARGET.tar.gz"; extract() { tar -xzOf "$1" --wildcards '*/aistudio2api'; } ;;
+          esac
+          mkdir dist packages
+          # fetch 下载一个版本的发行包，取出可执行文件写到 packages/<版本>
+          fetch() {
+            gh release download "$1" -R "$SOURCE" -p "aistudio2api-$1-$package" -D packages &&
+              extract "packages/aistudio2api-$1-$package" > "packages/$1"
+          }
+          fetch "$TAG"
+          # v0.4.3 是从这个 Release 取差分的最早版本
+          versions=$(gh release list -R "$SOURCE" --limit 100 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' |
+            sort -V | sed -n '/^v0\.4\.3$/,$p' | sed "/^$TAG\$/,\$d" | tail -n 3)
+          olds=()
+          for old in $versions; do
+            if fetch "$old"; then olds+=("$old=packages/$old"); else echo "::warning::$old 没有 $package"; fi
+          done
+          go run -mod=readonly ./build/delta -tag "$TAG" -target "$TARGET" -new "packages/$TAG" -dist dist "${olds[@]}"
+          [[ ${#olds[@]} -eq 0 ]] || gh release upload aistudio2api-updates --clobber dist/*.bsz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/update-*.json
+          retention-days: 1
+  manifest:
+    needs: delta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          jq -s '{tag: .[0].tag, targets: map(.targets) | add}' dist/*.json > update-manifest.json
+          gh release upload aistudio2api-updates --clobber update-manifest.json
+          # 清单里没有的差分属于更早的版本
+          jq -r '.targets[].deltas[]?.asset' update-manifest.json > current.txt
+          for name in $(gh release view aistudio2api-updates --json assets -q '.assets[].name | select(endswith(".bsz"))'); do
+            grep -qxF "$name" current.txt || gh release delete-asset aistudio2api-updates "$name" --yes
+          done
