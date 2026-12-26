@@ -211,7 +211,7 @@ func internInterpreter(hash string, text string) string {
 func pageCacheNotesMatch(a, b pageCacheNotes) bool {
 	return sourcePositionEqual(a.Loader, b.Loader) &&
 		a.LoaderMissing == b.LoaderMissing &&
-		a.StartersGallery == b.StartersGallery &&
+		slices.Equal(a.Modules, b.Modules) &&
 		starterSeriesListEqual(a.Starters, b.Starters) &&
 		maps.Equal(a.Fonts, b.Fonts) &&
 		a.AuditKey == b.AuditKey &&
@@ -255,6 +255,10 @@ func tagScriptEqual(a, b *tagScript) bool {
 		a.HostSuffix == b.HostSuffix &&
 		a.Version == b.Version &&
 		a.Diagnostics == b.Diagnostics &&
+		a.Release == b.Release &&
+		maps.EqualFunc(a.Params, b.Params, func(x, y tagParams) bool {
+			return slices.Equal(x.Config, y.Config) && slices.Equal(x.Event, y.Event)
+		}) &&
 		slices.Equal(a.Experiments, b.Experiments) &&
 		slices.Equal(a.Studies, b.Studies)
 }

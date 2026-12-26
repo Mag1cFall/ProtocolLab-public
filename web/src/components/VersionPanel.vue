@@ -202,7 +202,7 @@ onDeactivated(() => {
       </div>
     </header>
     <div
-      class="page-x flex min-h-0 flex-1 flex-col py-4 md:overflow-hidden md:py-8 md:[scrollbar-gutter:stable]"
+      class="page-x flex min-h-0 flex-1 flex-col py-4 max-md:shrink-0 max-md:basis-auto md:overflow-hidden md:py-8 md:[scrollbar-gutter:stable]"
     >
       <article class="shrink-0 rounded-lg border border-line bg-panel p-4">
         <dl class="grid gap-4 sm:grid-cols-2">

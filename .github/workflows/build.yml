@@ -96,6 +96,46 @@ jobs:
           path: dist/update-*.json
           retention-days: 1
 
+  build-android:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/go-setup
+        with:
+          cache: checks-linux
+          target: android-arm64
+      - uses: ./.github/actions/artifact
+        with:
+          name: frontend
+          path: internal/webui/dist
+      - name: Build
+        env:
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          export CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          export CXX="$CC++"
+          go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,--gc-sections -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api ./cmd/aistudio2api
+      - name: Package
+        run: |
+          bash build/delta/target.sh "$VERSION" android-arm64 dist/bin/aistudio2api dist & delta=$!
+          name="aistudio2api-$VERSION-android-arm64"
+          mkdir "dist/$name"
+          cp dist/bin/aistudio2api "dist/$name/"
+          tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
+          gh release upload "$VERSION" --clobber dist/*.tar.gz
+          wait "$delta"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: update-android-arm64
+          path: dist/update-*.json
+          retention-days: 1
+
   build-windows:
     runs-on: ubuntu-24.04
     permissions:
@@ -231,7 +271,7 @@ jobs:
           lipo -create -output "$app/Contents/MacOS/aistudio2api" dist/bin/desktop-arm64 dist/bin/desktop-amd64
           cp -R build/darwin/icons.icns build/darwin/*.lproj "$app/Contents/Resources/"
           cp -R internal/webui/dist "$bundle/webui/dist"
-          cp internal/i18n/messages/*.json.gz "$bundle/i18n/messages/"
+          cp internal/i18n/messages/*.json "$bundle/i18n/messages/"
           cp internal/aistudio/gemma3.model.zst internal/aistudio/s2t_dict.zst "$bundle/"
           cp build/darwin/Info.plist "$app/Contents/"
           plutil -replace CFBundleShortVersionString -string "$number" "$app/Contents/Info.plist"
@@ -253,7 +293,7 @@ jobs:
           wait "$arm64"
           wait "$amd64"
 
-  # macOS runner 核少且排队久，命令行版的更新包在 Linux 上与桌面打包同时生成
+  # macOS runner 核少且排队久，命令行版的差分在 Linux 上与桌面打包同时生成
   update-macos:
     runs-on: ubuntu-24.04
     permissions:
@@ -325,7 +365,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: [build-linux, build-windows, desktop-macos, update-macos, desktop-linux]
+    needs: [build-linux, build-android, build-windows, desktop-macos, update-macos, desktop-linux]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

@@ -112,7 +112,8 @@ func TestGeminiResponseFormatImageMIME(t *testing.T) {
 		{"task unspecified", `"imageConfig":{"task":"TASK_UNSPECIFIED"}`, "", "", ""},
 		{"invalid task", `"imageConfig":{"task":"PAINT"}`, "", "", "task must be upscale or svg_layering"},
 		{"invalid compression", `"imageConfig":{"outputCompressionQuality":101}`, "", "", "outputCompressionQuality must be between 0 and 100"},
-		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "", "", `generationConfig.responseFormat.image.mimeType "IMAGE_WEBP" is not supported`},
+		{"WebP converted from upstream output", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "", "", ""},
+		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_BMP"}}`, "", "", `generationConfig.responseFormat.image.mimeType "IMAGE_BMP" is not supported`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var input geminiRequest

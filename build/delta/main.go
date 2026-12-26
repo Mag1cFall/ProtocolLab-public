@@ -1,4 +1,4 @@
-// Command delta 为一个平台目标生成 zstd 整包、来自历史版本的 AISBSD01 差分补丁与更新清单片段
+// Command delta 为一个平台目标生成来自历史版本的 AISBSD01 差分补丁与更新清单片段
 package main
 
 import (
@@ -23,14 +23,12 @@ type updateManifest struct {
 }
 
 type updateTargetAssets struct {
-	Full   *updateFullAsset   `json:"full,omitempty"`
+	Full   updateFullAsset    `json:"full"`
 	Deltas []updateDeltaAsset `json:"deltas,omitempty"`
 }
 
 type updateFullAsset struct {
-	Asset  string `json:"asset"`
 	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
 }
 
 type updateDeltaAsset struct {
@@ -45,32 +43,23 @@ func main() {
 	tag := flag.String("tag", "", "发行版本标签")
 	target := flag.String("target", "", "平台目标，例如 windows-amd64")
 	newPath := flag.String("new", "", "新版本可执行文件")
-	fullPath := flag.String("full", "", "输出的 .zst 整包")
-	level := flag.Int("level", 19, "zstd 级别")
-	manifestPath := flag.String("manifest", "", "输出的更新清单片段")
+	dist := flag.String("dist", "", "输出补丁与更新清单片段的目录")
 	flag.Parse()
-	if err := run(*tag, *target, *newPath, *fullPath, *level, *manifestPath, flag.Args()); err != nil {
+	if err := run(*tag, *target, *newPath, *dist, flag.Args()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-// run 并行生成整包与各历史版本的补丁，olds 每项为 <版本>=<可执行文件>，补丁写在整包所在目录
-func run(tag, target, newPath, fullPath string, level int, manifestPath string, olds []string) error {
+// run 并行生成各历史版本的补丁，olds 每项为 <版本>=<可执行文件>
+func run(tag, target, newPath, dist string, olds []string) error {
 	newData, err := os.ReadFile(newPath)
 	if err != nil {
 		return err
 	}
-	assets := updateTargetAssets{Deltas: make([]updateDeltaAsset, len(olds))}
+	image := newNewImage(newData)
+	assets := updateTargetAssets{Full: updateFullAsset{SHA256: sha256Hex(newData)}, Deltas: make([]updateDeltaAsset, len(olds))}
 	var group errgroup.Group
-	group.Go(func() error {
-		packed, err := compressZstd(newData, level)
-		if err != nil {
-			return err
-		}
-		assets.Full = &updateFullAsset{Asset: filepath.Base(fullPath), SHA256: sha256Hex(newData), Size: int64(len(packed))}
-		return writeAsset(fullPath, packed, len(newData))
-	})
 	for i, spec := range olds {
 		group.Go(func() error {
 			from, oldPath, _ := strings.Cut(spec, "=")
@@ -78,13 +67,14 @@ func run(tag, target, newPath, fullPath string, level int, manifestPath string, 
 			if err != nil {
 				return err
 			}
-			patch, err := createBinaryDelta(oldData, newData, level)
+			patch, err := createBinaryDelta(oldData, image)
 			if err != nil {
 				return err
 			}
 			name := fmt.Sprintf("aistudio2api-%s-to-%s-%s.bsz", from, tag, target)
 			assets.Deltas[i] = updateDeltaAsset{From: from, FromSHA256: sha256Hex(oldData), Asset: name, SHA256: sha256Hex(patch), Size: int64(len(patch))}
-			return writeAsset(filepath.Join(filepath.Dir(fullPath), name), patch, len(newData))
+			fmt.Printf("%s: %d -> %d B (%.1f%%)\n", name, len(newData), len(patch), float64(len(patch))*100/float64(len(newData)))
+			return os.WriteFile(filepath.Join(dist, name), patch, 0o644)
 		})
 	}
 	if err := group.Wait(); err != nil {
@@ -94,12 +84,7 @@ func run(tag, target, newPath, fullPath string, level int, manifestPath string, 
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(manifestPath, append(encoded, '\n'), 0o644)
-}
-
-func writeAsset(path string, data []byte, rawSize int) error {
-	fmt.Printf("%s: %d -> %d B (%.1f%%)\n", filepath.Base(path), rawSize, len(data), float64(len(data))*100/float64(rawSize))
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(filepath.Join(dist, "update-"+target+".json"), append(encoded, '\n'), 0o644)
 }
 
 func sha256Hex(data []byte) string {
@@ -108,8 +93,9 @@ func sha256Hex(data []byte) string {
 }
 
 // createBinaryDelta 生成 AISBSD01 补丁：40 字节头后接 ctrl、diff、extra 三段 zstd 流
-func createBinaryDelta(oldData, newData []byte, level int) ([]byte, error) {
-	records := matchRecords(newMatchIndex(oldData), newData)
+func createBinaryDelta(oldData []byte, image *newImage) ([]byte, error) {
+	newData := image.data
+	records := matchRecords(oldData, image)
 	var ctrl, diff, extra []byte
 	for i, r := range records {
 		next := r.oldPos + r.addLen
@@ -128,7 +114,7 @@ func createBinaryDelta(oldData, newData []byte, level int) ([]byte, error) {
 	var group errgroup.Group
 	for i := range streams {
 		group.Go(func() (err error) {
-			streams[i], err = compressZstd(streams[i], level)
+			streams[i], err = compressZstd(streams[i])
 			return err
 		})
 	}
@@ -144,14 +130,14 @@ func createBinaryDelta(oldData, newData []byte, level int) ([]byte, error) {
 }
 
 // compressZstd 以系统 zstd 的全部核心压缩
-func compressZstd(data []byte, level int) ([]byte, error) {
-	cmd := exec.Command("zstd", fmt.Sprintf("-%d", level), "-T0", "-q", "-c")
+func compressZstd(data []byte) ([]byte, error) {
+	cmd := exec.Command("zstd", "-19", "-T0", "-q", "-c")
 	cmd.Stdin = bytes.NewReader(data)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("zstd -%d: %w (%s)", level, err, bytes.TrimSpace(errBuf.Bytes()))
+		return nil, fmt.Errorf("zstd: %w (%s)", err, bytes.TrimSpace(errBuf.Bytes()))
 	}
 	return out.Bytes(), nil
 }

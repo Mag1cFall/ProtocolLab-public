@@ -1,4 +1,5 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
+import { serviceFetch } from '@/base'
 import { api, openAdminEvents } from '@/api'
 import { apiVisible } from '@/apiModels'
 import { syncServerClock } from '@/elapsed'
@@ -41,6 +42,7 @@ const stopPending = ref(false)
 const refreshingRequests = ref(false)
 const launchCancellationRequested = ref(false)
 const notice = reactive({ id: 0, message: '', tone: 'success' as 'success' | 'info' | 'error' })
+let noticeCount = 0
 // floatBottomOffset 是底部固定栏占用的高度，单位 px，右下浮层栈从其上方开始排列
 const floatBottomOffset = ref(0)
 const settingsUnsaved = ref(false)
@@ -127,22 +129,75 @@ let logFlushFrame = 0
 let pendingRequests: RequestSummary[] = []
 let requestFlushTimer: number | undefined
 
-// showNotice 显示一次操作结果，成功与提示的倒计时由浮层组件管理，错误提示保留到手动关闭或下一条提示
-function showNotice(message: string, tone: 'success' | 'info' | 'error'): void {
-  notice.id++
-  notice.message = message
-  notice.tone = tone
+// NoticeAction 是可撤销操作的提示动作：按撤销执行 undo，提示以其他方式消失时执行 done，页面关闭时 closing 为真
+// keep 为真的提示被其他提示盖住时不算消失，盖住它的提示消失后重新显示
+interface NoticeAction {
+  keep?: boolean
+  undo: () => void
+  done: (closing: boolean) => void
+}
+const noticeAction = shallowRef<NoticeAction>()
+// covered 是被盖住的 keep 提示，后盖住的在末尾
+const covered: (typeof notice & { action: NoticeAction })[] = []
+
+function finishNotice(closing = false): void {
+  const action = noticeAction.value
+  noticeAction.value = undefined
+  action?.done(closing)
 }
 
-// closeNotice 关闭当前提示；给出 id 时只在仍为该条提示时关闭
-function closeNotice(id?: number): void {
-  if (id !== undefined && notice.id !== id) return
-  notice.message = ''
+// showNotice 显示一次操作结果，成功与提示的倒计时由浮层组件管理，错误提示保留到手动关闭或下一条提示
+function showNotice(
+  message: string,
+  tone: 'success' | 'info' | 'error',
+  action?: NoticeAction,
+): void {
+  if (noticeAction.value?.keep) covered.push({ ...notice, action: noticeAction.value })
+  else finishNotice()
+  Object.assign(notice, { id: ++noticeCount, message, tone })
+  noticeAction.value = action
+}
+
+// hideNotice 收起当前提示，有被盖住的提示时重新显示它
+function hideNotice(): void {
+  const { action, ...shown } = covered.pop() ?? { action: undefined, message: '' }
+  Object.assign(notice, shown)
+  noticeAction.value = action
+}
+
+function undoNotice(): void {
+  const action = noticeAction.value
+  hideNotice()
+  action?.undo()
+}
+
+// closeNotice 关闭当前提示；给出 id 时关闭该条提示，已消失时不做任何事
+function closeNotice(id = notice.id): void {
+  const index = covered.findIndex((item) => item.id === id)
+  const action = index === -1 ? noticeAction.value : covered[index]!.action
+  if (index !== -1) covered.splice(index, 1)
+  else if (notice.id === id) hideNotice()
+  else return
+  action?.done(false)
+}
+
+// pushes 是事件流推送各类快照的次数
+const pushes = { status: 0, accounts: 0, models: 0, cooldowns: 0 }
+
+// readSnapshot 读取一份快照交给 apply，读取期间事件流推送过同类快照时以推送的为准
+async function readSnapshot<T>(
+  kind: keyof typeof pushes,
+  read: () => Promise<T>,
+  apply: (value: T) => void,
+): Promise<void> {
+  const seen = pushes[kind]
+  const value = await read()
+  if (seen === pushes[kind]) apply(value)
 }
 
 async function loadStatus(): Promise<void> {
   try {
-    status.value = await api.status()
+    await readSnapshot('status', api.status, (value) => (status.value = value))
   } catch {
     status.value = null
   } finally {
@@ -154,7 +209,9 @@ async function loadAccounts(): Promise<void> {
   loading.accounts = accounts.value.length === 0
   errors.accounts = ''
   try {
-    accounts.value = await api.accounts()
+    await readSnapshot('accounts', api.accounts, (value) => {
+      accounts.value = keepUnchanged(accounts.value, value)
+    })
   } catch (error) {
     errors.accounts = errorText(error)
   } finally {
@@ -166,7 +223,7 @@ async function loadModels(): Promise<void> {
   loading.models = catalogModels.value.length === 0
   errors.models = ''
   try {
-    catalogModels.value = await api.models()
+    await readSnapshot('models', api.models, (value) => (catalogModels.value = value))
   } catch (error) {
     errors.models = errorText(error)
   } finally {
@@ -178,7 +235,7 @@ async function loadCooldowns(): Promise<void> {
   loading.cooldowns = cooldowns.value.length === 0
   errors.cooldowns = ''
   try {
-    cooldowns.value = await api.cooldowns()
+    await readSnapshot('cooldowns', api.cooldowns, (value) => (cooldowns.value = value))
   } catch (error) {
     errors.cooldowns = errorText(error)
   } finally {
@@ -270,6 +327,7 @@ async function commitDelete(keepalive = false, id?: number): Promise<void> {
 }
 
 function flushDelete(): void {
+  finishNotice(true)
   void commitDelete(true)
 }
 
@@ -415,6 +473,19 @@ function mergeRequests(items: RequestSummary[], batch: RequestSummary[]): Reques
   return drop.size > 0 ? merged.filter((_, i) => !drop.has(i)) : merged
 }
 
+// keepUnchanged 让内容没有变化的账户沿用原对象，全部没有变化时沿用原列表，界面只更新变化的账户
+function keepUnchanged(previous: Account[], next: Account[]): Account[] {
+  const known = new Map(previous.map((account) => [account.id, account]))
+  const kept = next.map((account) => {
+    const old = known.get(account.id)
+    return JSON.stringify(old) === JSON.stringify(account) ? old! : account
+  })
+  return kept.length === previous.length &&
+    kept.every((account, index) => account === previous[index])
+    ? previous
+    : kept
+}
+
 function updateAccount(account: Account): void {
   const index = accounts.value.findIndex((item) => item.id === account.id)
   if (index === -1) return
@@ -433,7 +504,7 @@ const restartStalled = ref(false)
 function waitForRestart(previous = status.value?.version, startedAt = Date.now()): void {
   eventConnection?.close()
   window.setTimeout(async () => {
-    const response = await fetch('/api/status', { cache: 'no-store' }).catch(() => undefined)
+    const response = await serviceFetch('/api/status', { cache: 'no-store' }).catch(() => undefined)
     const current: ServiceStatus | undefined = response?.ok
       ? await response.json().catch(() => undefined)
       : undefined
@@ -457,6 +528,7 @@ function markConnected(): void {
 // handleAdminEvent 应用一条管理事件，各区域在收到第一份快照时结束加载
 function handleAdminEvent(event: AdminEvent): void {
   markConnected()
+  if (event.type in pushes) pushes[event.type as keyof typeof pushes]++
   if (event.type === 'status') {
     status.value = event.data
     loading.status = false
@@ -474,7 +546,7 @@ function handleAdminEvent(event: AdminEvent): void {
     return
   }
   if (event.type === 'accounts') {
-    accounts.value = event.data.accounts
+    accounts.value = keepUnchanged(accounts.value, event.data.accounts)
     loading.accounts = false
     return
   }
@@ -599,7 +671,9 @@ export function useConsole() {
     serviceState,
     startPending,
     stopPending,
+    noticeAction,
     showNotice,
+    undoNotice,
     closeNotice,
     loadAccountData,
     loadRequestData,

@@ -230,7 +230,7 @@ func (runtime *goWAARuntime) loadPageScripts(ctx context.Context) {
 			runtime.vitals.setCookieBar(false)
 		}
 		close(ready)
-		if err == nil && ctx.Err() == nil {
+		if err == nil && closedBefore(ctx, runtime.settled) {
 			runtime.analytics.load(ctx)
 		}
 	})
@@ -331,7 +331,7 @@ func (runtime *goWAARuntime) loadProfile(ctx context.Context) (string, error) {
 }
 
 // loadRenderedResources 在页面各部分渲染时在后台请求对应图片与字体
-// 框架请求产品标志、Inter 与 Google Symbols；主体请求 Inter Tight 与 Google 标志；入门卡片错峰请求示例预览图
+// 框架请求产品标志、Inter 与 Google Symbols；主体请求 Inter Tight 与 Google 标志；入门卡片错峰请求示例预览图；代码编辑框请求 Google Sans Mono
 func (runtime *goWAARuntime) loadRenderedResources(ctx context.Context, document pageDocument, part pageRenderPart, images []string) {
 	var fonts [][2]string
 	switch part {
@@ -341,6 +341,8 @@ func (runtime *goWAARuntime) loadRenderedResources(ctx context.Context, document
 	case pageRenderMain:
 		images = append(images, googleLogoImage)
 		fonts = append(fonts, [2]string{runtime.fontURL(document, "Inter Tight"), "https://" + googleFontsHost + "/"})
+	case pageRenderCode:
+		fonts = append(fonts, [2]string{document.monoFont, aiStudioOrigin + "/"})
 	}
 	priority := "u=4, i"
 	if part == pageRenderCards {
@@ -401,8 +403,8 @@ func (runtime *goWAARuntime) fontURL(document pageDocument, family string) strin
 	return ""
 }
 
-// lockupImageURL 按官网页面主题偏好与账户 prefers-color-scheme 返回左上角产品标志地址
-func (runtime *goWAARuntime) lockupImageURL() string {
+// pageTheme 返回官网页面的主题偏好（1 为浅色、2 为深色、3 为跟随系统）与页面是否显示深色，跟随系统时取账户的 prefers-color-scheme
+func (runtime *goWAARuntime) pageTheme() (int, bool) {
 	theme := ""
 	if runtime.storage != nil {
 		var pref struct {
@@ -413,16 +415,21 @@ func (runtime *goWAARuntime) lockupImageURL() string {
 		}
 	}
 	switch theme {
-	case "dark":
-		return lockupDarkImage
 	case "light":
-		return lockupImage
+		return 1, false
+	case "dark":
+		return 2, true
 	default:
-		if strings.EqualFold(strings.TrimSpace(runtime.profile.ColorScheme), "dark") {
-			return lockupDarkImage
-		}
-		return lockupImage
+		return 3, strings.EqualFold(strings.TrimSpace(runtime.profile.ColorScheme), "dark")
 	}
+}
+
+// lockupImageURL 按页面主题返回左上角产品标志地址
+func (runtime *goWAARuntime) lockupImageURL() string {
+	if _, dark := runtime.pageTheme(); dark {
+		return lockupDarkImage
+	}
+	return lockupImage
 }
 
 // pageStorage 是 SpiderMonkey 页面写入并落盘的 localStorage 项
@@ -1039,6 +1046,12 @@ func (runtime *goWAARuntime) beforeUpload(ctx context.Context, rerun bool) strin
 	if !closedBefore(ctx, runtime.preferencesReady) {
 		return ""
 	}
+	runtime.recordInsert(ctx)
+	return runtime.pageToken()
+}
+
+// recordInsert 把插入文件的界面操作排入此前空闲区间，放不下时跳过并将步数计入 skippedInserts；调用前 GetUserPreferences 已返回
+func (runtime *goWAARuntime) recordInsert(ctx context.Context) {
 	dialog := !runtime.mediaAcknowledged.Load() && !acknowledgedMedia(runtime.preferences)
 	menu, picker := insertPause(), insertPause()
 	var reading time.Duration
@@ -1050,16 +1063,15 @@ func (runtime *goWAARuntime) beforeUpload(ctx context.Context, rerun bool) strin
 	opened := finished.Add(-menu - picker - reading)
 	if opened.Before(runtime.elements.lastRecorded()) {
 		runtime.skippedInserts.Add(int64(steps))
-	} else {
-		runtime.elements.insertClicked(opened)
-		runtime.elements.insertClicked(opened.Add(menu))
-		if dialog {
-			runtime.mediaAcknowledged.Store(true)
-			runtime.elements.disclaimer(opened.Add(menu+picker), finished)
-			runtime.acknowledgeMedia(ctx, finished)
-		}
+		return
 	}
-	return runtime.pageToken()
+	runtime.elements.insertClicked(opened)
+	runtime.elements.insertClicked(opened.Add(menu))
+	if dialog {
+		runtime.mediaAcknowledged.Store(true)
+		runtime.elements.disclaimer(opened.Add(menu+picker), finished)
+		runtime.acknowledgeMedia(ctx, finished)
+	}
 }
 
 // pageToken 返回页面载入时取得、仍在 pageTokenLifetime 内的 access token，没有时为空
@@ -1217,11 +1229,7 @@ func (runtime *goWAARuntime) countChip(ctx context.Context, body []byte, count f
 	}
 }
 
-// readAttached 在发出 GenerateContent 后 [700, 900) ms 经上传时登记的 pageDrive 读取末个 user 轮的非图片 Drive 附件
-func (runtime *goWAARuntime) readAttached(ctx context.Context, body []byte) {
-	runtime.readAttachedMeta(ctx, body, nil)
-}
-
+// readAttachedMeta 在发出 GenerateContent 后 [700, 900) ms 经上传时登记的 pageDrive 读取末个 user 轮的非图片 Drive 附件
 func (runtime *goWAARuntime) readAttachedMeta(ctx context.Context, body []byte, meta *GenerateBodyMeta) {
 	var ids []string
 	if meta != nil {

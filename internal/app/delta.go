@@ -20,29 +20,27 @@ import (
 )
 
 const (
-	// updateManifestAsset 是随发行版本上传的更新清单文件名，列出各目标的高压缩整包与跨版本差分补丁
+	// updateManifestAsset 是随发行版本上传的更新清单文件名，列出各目标的跨版本差分补丁
 	updateManifestAsset = "update-manifest.json"
 	// binaryDeltaMagic 标识采用 zstd 压缩三流（ctrl/diff/extra）的二进制差分补丁格式
 	binaryDeltaMagic = "AISBSD01"
 )
 
-// updateManifest 描述单个发行版本可下载的高压缩整包与跨版本差分补丁
+// updateManifest 描述单个发行版本可下载的跨版本差分补丁
 type updateManifest struct {
 	Tag     string                        `json:"tag"`
 	Targets map[string]updateTargetAssets `json:"targets"`
 }
 
-// updateTargetAssets 列出同一平台架构目标的高压缩整包与来自历史版本的差分补丁
+// updateTargetAssets 列出同一平台架构目标的新可执行文件摘要与来自历史版本的差分补丁
 type updateTargetAssets struct {
-	Full   *updateFullAsset   `json:"full,omitempty"`
-	Deltas []updateDeltaAsset `json:"deltas,omitempty"`
+	Full   updateFullAsset    `json:"full"`
+	Deltas []updateDeltaAsset `json:"deltas"`
 }
 
-// updateFullAsset 描述单个目标的高压缩整包（.zst）及其解压后可执行文件的 SHA-256 与字节大小
+// updateFullAsset 是新版本可执行文件的 SHA-256
 type updateFullAsset struct {
-	Asset  string `json:"asset"`
 	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
 }
 
 // updateDeltaAsset 描述从历史版本 From 重建目标文件的差分补丁
@@ -131,16 +129,7 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func decodeZstdBytes(compressed []byte) ([]byte, error) {
-	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
-	if err != nil {
-		return nil, err
-	}
-	defer decoder.Close()
-	return decoder.DecodeAll(compressed, nil)
-}
-
-// fetchUpdateManifest 读取 release 的更新清单，缺失、解析失败或无目标条目时返回 nil 以改用传统发行包
+// fetchUpdateManifest 读取 release 的更新清单，缺失、解析失败或无目标条目时返回 nil 以改用完整发行包
 func (u *selfUpdater) fetchUpdateManifest(ctx context.Context, release *githubRelease) *updateManifest {
 	logWarn := func(msg string, attrs ...any) {
 		if ctx.Err() == nil && u.requests != nil {
@@ -148,7 +137,7 @@ func (u *selfUpdater) fetchUpdateManifest(ctx context.Context, release *githubRe
 		}
 	}
 	logFail := func(attrs ...any) {
-		logWarn("读取更新清单失败，改用传统发行包", attrs...)
+		logWarn("读取更新清单失败，改用完整发行包", attrs...)
 	}
 	transport, err := u.newTransport()
 	if err != nil {
@@ -179,15 +168,14 @@ func (u *selfUpdater) fetchUpdateManifest(ctx context.Context, release *githubRe
 		return nil
 	}
 	if len(manifest.Targets) == 0 {
-		logWarn("更新清单缺少目标条目，改用传统发行包")
+		logWarn("更新清单缺少目标条目，改用完整发行包")
 		return nil
 	}
 	return &manifest
 }
 
 // resolveUpdateStream 按更新清单获取目标可执行文件流与未压缩字节数
-// 命中 targetKey 时先试 .bsz 差分补丁，未命中或校验失败改用同目标 .zst 整包；.zst 失败或 ctx 取消直接报错
-// 清单缺失、未含 targetKey 或缺少 .zst 条目时下载 fallbackAsset（archiveBinary 非空时解包）
+// 清单中有 targetKey 时先试 .bsz 差分补丁，没有可用的差分时下载完整发行包 fallbackAsset（archiveBinary 非空时解包）
 func (u *selfUpdater) resolveUpdateStream(
 	ctx context.Context,
 	release *githubRelease,
@@ -200,16 +188,6 @@ func (u *selfUpdater) resolveUpdateStream(
 		if target, ok := manifest.Targets[targetKey]; ok {
 			if rebuilt, ok := u.tryDeltaUpdate(ctx, release, basePath, target); ok {
 				return io.NopCloser(bytes.NewReader(rebuilt)), int64(len(rebuilt)), nil
-			}
-			if ctx.Err() != nil {
-				return nil, 0, ctx.Err()
-			}
-			if target.Full != nil && target.Full.Asset != "" && target.Full.SHA256 != "" && strings.HasSuffix(target.Full.Asset, ".zst") {
-				full, err := u.downloadCompressedFullUpdate(ctx, release, target.Full)
-				if err != nil {
-					return nil, 0, err
-				}
-				return io.NopCloser(bytes.NewReader(full)), int64(len(full)), nil
 			}
 		}
 	}
@@ -224,9 +202,9 @@ func (u *selfUpdater) resolveUpdateStream(
 }
 
 // tryDeltaUpdate 按当前版本 u.version 匹配差分补丁并重建目标二进制
-// 依次校验本地基线文件（经 EvalSymlinks 解析）、补丁文件与重建结果的 SHA-256，任一步失败返回 false 供上层回落整包
+// 依次校验本地基线文件（经 EvalSymlinks 解析）、补丁文件与重建结果的 SHA-256，任一步失败返回 false 供上层改用完整发行包
 func (u *selfUpdater) tryDeltaUpdate(ctx context.Context, release *githubRelease, basePath string, target updateTargetAssets) ([]byte, bool) {
-	if basePath == "" || len(target.Deltas) == 0 || target.Full == nil || target.Full.SHA256 == "" {
+	if basePath == "" || target.Full.SHA256 == "" {
 		return nil, false
 	}
 	var candidate *updateDeltaAsset
@@ -277,20 +255,4 @@ func (u *selfUpdater) tryDeltaUpdate(ctx context.Context, release *githubRelease
 		return nil, false
 	}
 	return rebuilt, true
-}
-
-// downloadCompressedFullUpdate 下载并解压 .zst 整包，按 full.SHA256 校验解压后二进制完整性
-func (u *selfUpdater) downloadCompressedFullUpdate(ctx context.Context, release *githubRelease, full *updateFullAsset) ([]byte, error) {
-	compressed, err := u.download(ctx, release, full.Asset)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := decodeZstdBytes(compressed)
-	if err != nil {
-		return nil, fmt.Errorf("解压高压缩整包: %w", err)
-	}
-	if !strings.EqualFold(sha256Hex(plain), full.SHA256) {
-		return nil, fmt.Errorf("校验高压缩整包失败: 摘要不匹配")
-	}
-	return plain, nil
 }

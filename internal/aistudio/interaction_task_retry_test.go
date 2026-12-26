@@ -160,7 +160,7 @@ func TestInteractionCreateResponseHostedFlag(t *testing.T) {
 }
 
 func TestInteractionStreamAndCancelPayloads(t *testing.T) {
-	body, proofAt, err := EncodeGetInteractionStreamRequest("int-1", "deep-research-preview-04-2026")
+	body, proofAt, err := encodeGetInteractionStreamRequest("int-1", "deep-research-preview-04-2026", false)
 	if err != nil || proofAt <= 0 {
 		t.Fatalf("EncodeGetInteractionStreamRequest failed: proofAt=%d err=%v", proofAt, err)
 	}

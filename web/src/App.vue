@@ -36,9 +36,9 @@ import UiIcon from '@/components/UiIcon.vue'
 import { useNoticeClamp } from '@/clamp'
 import { editable } from '@/keyboard'
 import { cachedLoader } from '@/lazy'
-import { useHorizontalNavFade } from '@/navScroll'
+import { useHorizontalNavFade, useRevealCurrent } from '@/navScroll'
 import { periodicTableLoader, prefetchStudioEntry } from '@/playground/preload'
-import { readPreference, writePreference } from '@/preference'
+import { preference } from '@/preference'
 import { useTabParam } from '@/url'
 import { pauseWarmup, schedulePrefetchQueue } from '@/warmup'
 import { useRoute, useRouter } from 'vue-router'
@@ -141,31 +141,22 @@ const navigationBar = ref<HTMLElement | null>(null)
 const navFadeRight = useHorizontalNavFade(navigationBar)
 const mainEl = useTemplateRef<HTMLElement>('mainEl')
 
-const wideQuery = window.matchMedia('(min-width: 48rem)')
+useRevealCurrent(navigationBar, currentTab)
 
-// revealCurrentTab 把窄屏横向导航的当前项横向滚入视野
-function revealCurrentTab(): void {
-  if (wideQuery.matches) return
-  const bar = navigationBar.value!
-  const item = bar.querySelector('[aria-current="page"]')!
-  const barRect = bar.getBoundingClientRect()
-  const itemRect = item.getBoundingClientRect()
-  if (itemRect.left < barRect.left) bar.scrollLeft -= barRect.left - itemRect.left
-  else if (itemRect.right > barRect.right) bar.scrollLeft += itemRect.right - barRect.right
-}
-watch(currentTab, revealCurrentTab, { flush: 'post' })
-
-// defaultSidebarWidth 是宽屏侧栏的默认宽度，双击拖动条恢复
+// defaultSidebarWidth 是宽屏侧栏的默认宽度，双击拖动条恢复；侧栏宽度以默认字号下的像素记录，随浏览器字号缩放
 const defaultSidebarWidth = 256
 const minSidebarWidth = 176
 const maxSidebarWidth = 360
-const sidebarWidth = ref(
-  readPreference('app.sidebarWidth', defaultSidebarWidth, (value) => typeof value === 'number'),
+const sidebarWidth = preference(
+  'app.sidebarWidth',
+  defaultSidebarWidth,
+  (value) => typeof value === 'number',
 )
 const resizingSidebar = ref(false)
 let sidebarResizeStartX = 0
 let sidebarResizeStartWidth = 0
-watch(sidebarWidth, (value) => writePreference('app.sidebarWidth', value))
+// sidebarResizeScale 是浏览器字号与默认字号 16 px 的比值
+let sidebarResizeScale = 1
 
 function clampSidebarWidth(value: number): number {
   return Math.round(Math.min(maxSidebarWidth, Math.max(minSidebarWidth, value)))
@@ -178,6 +169,7 @@ function startSidebarResize(event: PointerEvent): void {
   handle.setPointerCapture(event.pointerId)
   sidebarResizeStartX = event.clientX
   sidebarResizeStartWidth = sidebarWidth.value
+  sidebarResizeScale = parseFloat(getComputedStyle(document.documentElement).fontSize) / 16
   resizingSidebar.value = true
   event.preventDefault()
 }
@@ -185,7 +177,7 @@ function startSidebarResize(event: PointerEvent): void {
 function moveSidebarResize(event: PointerEvent): void {
   if (!resizingSidebar.value) return
   sidebarWidth.value = clampSidebarWidth(
-    sidebarResizeStartWidth + event.clientX - sidebarResizeStartX,
+    sidebarResizeStartWidth + (event.clientX - sidebarResizeStartX) / sidebarResizeScale,
   )
 }
 
@@ -212,6 +204,7 @@ const {
   loading,
   errors,
   notice,
+  noticeAction,
   floatBottomOffset,
   settingsUnsaved,
   disconnected,
@@ -324,6 +317,16 @@ function handleStartService(): void {
   void startService()
 }
 
+// 首次载入账户后没有账户且地址未指定页面时，首屏从日志换成账户页
+watch(
+  () => loading.accounts,
+  () => {
+    if (route.name !== 'console' || window.location.search !== '' || errors.accounts !== '') return
+    if (accounts.value.length === 0) selectTab('accounts')
+  },
+  { once: true },
+)
+
 // logout 交由根组件在确认未保存设置后提交待删账户并退出登录
 function logout(): void {
   emit('logout')
@@ -355,7 +358,6 @@ function onGlobalKeydown(event: KeyboardEvent): void {
 let cancelStudioWarmup: (() => void) | undefined
 
 onMounted(() => {
-  revealCurrentTab()
   window.addEventListener('keydown', onGlobalKeydown)
   // 首屏可交互后的空闲时段预热 API 试用页入口、字体与周期表分块，输入时自动让出，保持首屏与首次进试用页均不退化
   cancelStudioWarmup = schedulePrefetchQueue([prefetchStudioEntry, periodicTableLoader.prefetch], {
@@ -381,7 +383,7 @@ onUnmounted(() => {
   <div class="flex h-full w-full flex-col md:flex-row">
     <aside
       class="app-sidebar relative grid w-full min-w-0 shrink-0 border-b border-line bg-panel md:border-r md:border-b-0"
-      :style="{ '--sidebar-width': `${sidebarWidth}px` }"
+      :style="{ '--sidebar-width': `${sidebarWidth / 16}rem` }"
     >
       <div
         class="flex h-14 min-w-0 items-center gap-2.5 border-b border-line px-4 [grid-area:brand]"
@@ -456,7 +458,7 @@ onUnmounted(() => {
           v-for="item in navigation"
           :key="item.id"
           :class="[
-            'flex w-auto shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left whitespace-nowrap transition md:w-full',
+            'relative flex w-auto shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left whitespace-nowrap transition md:w-full',
             currentTab === item.id
               ? 'bg-blue-600 text-white'
               : 'text-gray-400 hover:bg-raised hover:text-white',
@@ -489,7 +491,7 @@ onUnmounted(() => {
       </nav>
 
       <div class="min-w-0 overflow-hidden border-t border-line p-2 [grid-area:status] md:p-4">
-        <div class="flex min-h-6 items-center justify-between gap-2 md:mb-4">
+        <div class="flex min-h-6 items-center justify-between gap-2 md:mb-4 md:flex-wrap">
           <div
             v-if="disconnected"
             class="flex min-w-0 flex-1 items-center gap-2 text-sm text-amber-300"
@@ -718,7 +720,7 @@ onUnmounted(() => {
         />
         <Transition name="notice">
           <AutoDismissRow
-            v-if="notice.message"
+            v-if="notice.message && !noticeAction?.keep"
             tag="div"
             :active="notice.tone !== 'error'"
             :duration="3200"
