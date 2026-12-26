@@ -1,0 +1,26 @@
+name: android-container-probe
+on:
+  push:
+    branches: ['android-probe*']
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        args: ['androidboot.redroid_gpu_mode=guest', 'androidboot.redroid_gpu_mode=guest androidboot.use_memfd=true']
+        tag: ['8.1.0-latest', '9.0.0-latest']
+    steps:
+      - name: 探测
+        run: |
+          set +e
+          (sudo apt-get update; sudo apt-get install -y adb) > /dev/null 2>&1
+          sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+          sudo modprobe ashmem_linux; ls -l /dev/ashmem
+          docker run -d --privileged --name redroid -p 5555:5555 redroid/redroid:${{ matrix.tag }} ${{ matrix.args }}
+          for i in $(seq 45); do adb connect 127.0.0.1:5555 > /dev/null; [ "$(timeout 5 adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && { echo "boot ok $i"; break; }; sleep 2; done
+          docker ps -a --format '{{.Status}}'; adb devices
+          docker exec redroid /system/bin/sh -c 'getprop | grep -E "boot_completed|init.svc.*(zygote|surface|servicemanager|system)|sdk\]|abilist\]"; ps -A | head -60 | tail -50' | cut -c1-160
+          docker exec redroid /system/bin/logcat -d 2>&1 | grep -E " [EF] " | grep -v "^---" | cut -c1-200 | head -40
+          sudo dmesg | tail -8 | cut -c1-200
