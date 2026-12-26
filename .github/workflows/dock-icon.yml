@@ -1,0 +1,65 @@
+name: dock-icon
+
+on:
+  push:
+    branches: ['dock-icon*']
+
+env:
+  LAB_KEY: ${{ secrets.LAB_KEY }}
+  STAGE: aistudio/evidence/desktop/20261226-macos-dock-icon
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: node .github/lab.mjs open && mkdir product && tar -xzf product.tar.gz -C product
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.18.0' }
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - uses: ./product/.github/actions/static-libraries
+        with: { target: 'darwin-${{ matrix.arch }}' }
+      - working-directory: product/web
+        run: npm ci --no-audit --no-fund && npm run build
+      - working-directory: product
+        env: { CGO_ENABLED: '1', MACOSX_DEPLOYMENT_TARGET: '13.0', GOARCH: '${{ matrix.arch }}' }
+        run: |
+          libraries=$RUNNER_TEMP/spidermonkey/darwin-$GOARCH webp=$RUNNER_TEMP/libwebp/darwin-$GOARCH
+          CGO_CPPFLAGS="-mmacosx-version-min=13.0 -I$libraries/include -I$webp/include" CGO_LDFLAGS="-mmacosx-version-min=13.0 -L$libraries/lib -L$webp/lib" \
+            go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -extldflags -Wl,-dead_strip" -o "../program/$GOARCH" ./cmd/aistudio2api
+      - uses: actions/upload-artifact@v4
+        with: { name: 'program-${{ matrix.arch }}', path: program, retention-days: 1 }
+
+  first:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64, name: arm-before, spec: before }
+          - { runner: macos-15, arch: arm64, name: arm-after-1, spec: after }
+          - { runner: macos-15, arch: arm64, name: arm-after-2, spec: after }
+          - { runner: macos-15-intel, arch: amd64, name: intel, spec: after before }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: node .github/lab.mjs open
+      - uses: actions/download-artifact@v4
+        with: { name: 'program-${{ matrix.arch }}', path: program }
+      - run: |
+          mkdir dmgs
+          curl -fsSL -o dmgs/v042.dmg https://github.com/Mag1cFall/AIStudio2API/releases/download/v0.4.2/aistudio2api-v0.4.2-darwin-universal.dmg
+          runs=()
+          for item in ${{ matrix.spec }}; do
+            if [[ $item == after ]]; then runs+=("after:v042:$PWD/program/${{ matrix.arch }}:-"); else runs+=("before:v042:-:-"); fi
+          done
+          bash "$STAGE/exact.sh" dmgs out "${runs[@]}"
+      - run: node .github/lab.mjs seal out sealed
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ matrix.name }}', path: sealed, retention-days: 1 }
